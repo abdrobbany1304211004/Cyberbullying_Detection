@@ -89,8 +89,7 @@ def ensure_models_from_gdrive() -> tuple[bool, str]:
             id=folder_id,
             output=tmp_dir,
             quiet=False,
-            use_cookies=False,
-            remaining_ok=True
+            use_cookies=False
         )
         if not downloaded:
             return False, (
