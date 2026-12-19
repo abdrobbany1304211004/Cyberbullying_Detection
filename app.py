@@ -1,6 +1,10 @@
+import gc
 import json
 import os
+import random
+import shutil
 import sys
+import tempfile
 import time
 import datetime
 import numpy as np
@@ -14,7 +18,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from preprocessing import preprocess_pipeline
+from preprocessing import preprocess_pipeline, SLANG_DICT
 
 # ==============================================================================
 # KONFIGURASI HALAMAN & GAYA TAMPILAN
@@ -50,7 +54,73 @@ st.markdown("""
 
 SAVED_MODELS_DIR = os.path.join(BASE_DIR, "saved_models")
 BEST_MODEL_FALLBACK_DIR = os.path.join(BASE_DIR, "best_model_cyberbullying")
+DEFAULT_GDRIVE_FOLDER_ID = "1HUadlbKdXNElm16Do9k_MwwipbgzIWfx"
 MAX_LEN = 128
+
+
+def get_gdrive_folder_id() -> str:
+    """Mengambil ID folder Google Drive dari environment/secrets atau default."""
+    env_id = os.environ.get("GDRIVE_MODELS_FOLDER_ID", "").strip()
+    if env_id:
+        return env_id
+    try:
+        secret_id = str(st.secrets.get("GDRIVE_MODELS_FOLDER_ID", "")).strip()
+        if secret_id:
+            return secret_id
+    except Exception:
+        pass
+    return DEFAULT_GDRIVE_FOLDER_ID
+
+
+def ensure_models_from_gdrive() -> tuple[bool, str]:
+    """Mengunduh folder saved_models dari Google Drive secara otomatis jika belum tersedia."""
+    folder_id = get_gdrive_folder_id()
+    if not folder_id:
+        return False, "ID folder Google Drive belum dikonfigurasi."
+
+    try:
+        import gdown
+    except ImportError:
+        return False, "Pustaka `gdown` belum terpasang. Jalankan `pip install gdown` terlebih dahulu."
+
+    tmp_dir = tempfile.mkdtemp(prefix="gdrive_models_", dir=BASE_DIR)
+    try:
+        downloaded = gdown.download_folder(
+            id=folder_id,
+            output=tmp_dir,
+            quiet=False,
+            use_cookies=False,
+            remaining_ok=True
+        )
+        if not downloaded:
+            return False, (
+                "Gagal mengunduh model dari Google Drive. Pastikan akses folder diatur ke "
+                "'Siapa saja yang memiliki link' (Anyone with the link)."
+            )
+
+        # Dukung baik link langsung ke folder saved_models maupun folder induk (misal Buku TA/saved_models)
+        nested_saved = os.path.join(tmp_dir, "saved_models")
+        if os.path.isdir(nested_saved):
+            source_dir = nested_saved
+        else:
+            source_dir = tmp_dir
+
+        os.makedirs(SAVED_MODELS_DIR, exist_ok=True)
+        for item_name in os.listdir(source_dir):
+            src_item = os.path.join(source_dir, item_name)
+            dst_item = os.path.join(SAVED_MODELS_DIR, item_name)
+            if os.path.isdir(src_item):
+                if os.path.exists(dst_item):
+                    shutil.rmtree(dst_item)
+                shutil.move(src_item, dst_item)
+            elif item_name == "models_registry.json" or item_name.endswith(".json"):
+                shutil.move(src_item, dst_item)
+
+        return True, "Model berhasil diunduh dari Google Drive."
+    except Exception as exc:
+        return False, f"Terjadi kendala saat mengunduh model dari Google Drive: {exc}"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ==============================================================================
@@ -101,14 +171,16 @@ def discover_available_models():
         meta["path"] = BEST_MODEL_FALLBACK_DIR
         models.append(meta)
 
-    # Urutkan agar model terbaik berada di urutan pertama (Default)
-    models.sort(key=lambda x: (not x.get("is_best", False), x.get("display_name", "")))
+    # Urutkan secara setara dengan model utama DistilBERT Indo di urutan pertama
+    model_priority = {"distilbert_indo": 0, "distilbert_multi": 1, "xlm_roberta": 2}
+    models.sort(key=lambda x: (model_priority.get(x.get("key", x.get("folder", "")), 99), x.get("display_name", "")))
     return models
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(max_entries=1, show_spinner=False)
 def load_model_and_tokenizer(model_path: str):
-    """Memuat model Transformer dan tokenizer ke memori secara efisien."""
+    """Memuat 1 model Transformer aktif ke memori (max_entries=1 agar hemat RAM di cloud)."""
+    gc.collect()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForSequenceClassification.from_pretrained(model_path, local_files_only=True).to(device)
@@ -192,12 +264,50 @@ def predict_batch(texts, tokenizer, model, device, threshold: float = 0.50, batc
 # ==============================================================================
 # INISIALISASI SESSION STATE
 # ==============================================================================
+SAMPLE_SENTENCES = [
+    "Anjir macet parah bgt hari ini ditambah motor gue mogok di jalan raya",
+    "Dasar lu cewek goblok ga tau malu, pantesan gaada yg mau sama lu!",
+    "Selamat ya atas pencapaian skripsinya hari ini, keren banget presentasinya!",
+    "Muka jelek item kayak lu gausah banyak gaya di sosmed deh najis bgt",
+    "Njir sinyal internet hari ini lemot parah bgt, bikin kesel pas lagi nugas",
+    "Usir aja kelompok kayak gitu dari negeri ini, bikin rusak dan nyampah doang!",
+    "Terima kasih banyak atas bantuan dan ilmunya selama bimbingan tugas akhir ini",
+    "Bct bgt sih ni org gblk, gaotak bgt klian smua pantesan dibenci!",
+    "Buset dah hujan deres bgt sore ini, jalanan depan kampus langsung banjir",
+    "Dasar kaum bodoh gak punya otak, kerjaannya cuma bikin onar di mana-mana!",
+    "Semoga hari ini berjalan lancar dan semua urusan kita dimudahkan ya teman-teman",
+    "Wong kyk kowe ora pantes tampil di depan umum, badan gede muka jlk bgt",
+    "Sialan bgt antrean parkiran panjang parah, mana cuaca panas bgt hari ini",
+    "Mending lu minggir deh orang tolol, bct bgt komentar sampah kayak gini!",
+    "Karya dan penelitiannya sangat inspiratif, semoga bermanfaat untuk masyarakat luas",
+    "Udah gblk miskin lg, gausah sok pinter deh lu di kolom komen njs!",
+    "Gila sih soal ujiannya susah bgt, otak gue langsung ngebul ngerjainnya",
+    "Pantesan hidup lu miskin dan gagal, otaknya emg udah gak beres dari lahir!",
+    "Semangat terus belajarnya, proses tidak akan mengkhianati hasil yang terbaik!",
+    "Kagak usah sok cakep deh lo, gaya doang selangit padahal aslinya cupu bgt",
+]
+
 if "history" not in st.session_state:
     st.session_state["history"] = []
 if "sample_input" not in st.session_state:
     st.session_state["sample_input"] = ""
+if "batch_text_input" not in st.session_state:
+    st.session_state["batch_text_input"] = ""
+if "gdrive_sync_error" not in st.session_state:
+    st.session_state["gdrive_sync_error"] = ""
+if "gdrive_sync_attempted" not in st.session_state:
+    st.session_state["gdrive_sync_attempted"] = False
 
 available_models = discover_available_models()
+if not available_models and not st.session_state["gdrive_sync_attempted"]:
+    st.session_state["gdrive_sync_attempted"] = True
+    with st.spinner("Mengunduh bobot model terlatih dari Google Drive (hanya sekali saat inisialisasi)..."):
+        ok, msg = ensure_models_from_gdrive()
+    if ok:
+        available_models = discover_available_models()
+        st.session_state["gdrive_sync_error"] = ""
+    else:
+        st.session_state["gdrive_sync_error"] = msg
 
 
 # ==============================================================================
@@ -215,10 +325,7 @@ with st.sidebar:
 
     st.subheader("⚙️ Pengaturan Inferensi")
     if available_models:
-        model_labels = []
-        for m in available_models:
-            tag = " ⭐ (Terbaik / Default)" if m.get("is_best") else ""
-            model_labels.append(f"{m['display_name']}{tag}")
+        model_labels = [m["display_name"] for m in available_models]
 
         selected_idx = st.selectbox(
             "Pilih Arsitektur Model:",
@@ -249,8 +356,9 @@ with st.sidebar:
 
     st.divider()
     st.markdown(
-        "<div class='small-muted'>Konfigurasi Pelatihan:<br>"
-        "LR = 2e-5 | Batch = 32 | Class Weighting 2.34x | 5 Seeds</div>",
+        f"<div class='small-muted'>Konfigurasi Pelatihan:<br>"
+        f"LR = 2e-5 | Batch = 32 | Class Weighting 2.34x | 5 Seeds<br>"
+        f"Kamus Slang &amp; Lokal: {len(SLANG_DICT)} kata</div>",
         unsafe_allow_html=True
     )
 
@@ -265,17 +373,21 @@ st.markdown(
 )
 
 if not available_models:
+    err_detail = f"\n\n**Detail:** {st.session_state['gdrive_sync_error']}" if st.session_state.get("gdrive_sync_error") else ""
     st.error(
         "Folder model terlatih belum ditemukan di direktori aplikasi.\n\n"
-        "**Cara Mengaktifkan Model Hasil Pelatihan Colab:**\n"
-        "1. Jalankan notebook `Cyberbullying_Audit_Dataset.ipynb`.\n"
-        "2. Unduh file **`paket_model_streamlit.zip`** .\n"
-        f"3. Ekstrak seluruh isinya langsung ke folder: `{BASE_DIR}` (sehingga muncul folder `saved_models/`)."
+        "**Cara Mengaktifkan Model:**\n"
+        "1. Pastikan folder Google Drive model diatur ke *Siapa saja yang memiliki link* lalu klik tombol unduh ulang di bawah, **atau**\n"
+        "2. Unduh manual folder `saved_models/` dari Google Drive dan letakkan di: "
+        f"`{BASE_DIR}`.{err_detail}"
     )
+    if st.button("🔄 Coba Unduh Ulang Model dari Google Drive"):
+        st.session_state["gdrive_sync_attempted"] = False
+        st.rerun()
 
 tab_single, tab_batch, tab_research = st.tabs([
     "🔍 Deteksi Kalimat & Komparasi Model",
-    "📁 Uji Massal (Upload CSV)",
+    "📝 Uji Massal (Banyak Kalimat / CSV)",
     "📊 Dashboard Performa Riset"
 ])
 
@@ -285,27 +397,46 @@ tab_single, tab_batch, tab_research = st.tabs([
 # ==============================================================================
 with tab_single:
     st.subheader("Uji Kalimat Baru")
-    st.caption("Pilih contoh preset di bawah untuk demo cepat, atau ketik kalimat baru:")
+    st.caption(
+        "Pilih contoh kalimat dari daftar di bawah, klik Acak Kalimat untuk mencoba kalimat secara random, "
+        "atau ketik kalimat baru langsung:"
+    )
 
-    c1, c2, c3, c4 = st.columns(4)
-    presets = {
-        "Contoh 1 (Hate Speech)": "Dasar lu cewek goblok ga tau malu, pantesan gaada yg mau sama lu!",
-        "Contoh 2 (Perundungan Fisik)": "Muka jelek item kayak lu gausah banyak gaya di sosmed deh najis bgt",
-        "Contoh 3 (Umpatan Non-HS)": "Anjir macet parah bgt hari ini ditambah motor gue mogok di jalan raya",
-        "Contoh 4 (Netral / Positif)": "Selamat ya atas pencapaian skripsinya hari ini, keren banget presentasinya!"
-    }
-    if c1.button("🔴 Hate Speech Eksplisit", use_container_width=True):
-        st.session_state["sample_input"] = presets["Contoh 1 (Hate Speech)"]
-    if c2.button("🔴 Perundungan / Slang", use_container_width=True):
-        st.session_state["sample_input"] = presets["Contoh 2 (Perundungan Fisik)"]
-    if c3.button("🟢 Kata Kasar Non-HS", use_container_width=True):
-        st.session_state["sample_input"] = presets["Contoh 3 (Umpatan Non-HS)"]
-    if c4.button("🟢 Kalimat Positif", use_container_width=True):
-        st.session_state["sample_input"] = presets["Contoh 4 (Netral / Positif)"]
+    placeholder_option = "-- Pilih contoh kalimat uji (tanpa label) --"
+    sample_options = [placeholder_option]
+    sample_map = {}
+    for i, text_item in enumerate(SAMPLE_SENTENCES, start=1):
+        short_preview = text_item if len(text_item) <= 85 else text_item[:82] + "..."
+        label = f"{i}. {short_preview}"
+        sample_options.append(label)
+        sample_map[label] = text_item
+
+    def apply_selected_sample():
+        chosen = st.session_state.get("preset_picker")
+        if chosen in sample_map:
+            st.session_state["sample_input"] = sample_map[chosen]
+
+    def pick_random_sample():
+        current = st.session_state.get("sample_input", "")
+        candidates = [s for s in SAMPLE_SENTENCES if s != current] or SAMPLE_SENTENCES
+        st.session_state["sample_input"] = random.choice(candidates)
+        st.session_state["preset_picker"] = placeholder_option
+
+    col_pick, col_rand = st.columns([3.5, 1])
+    with col_pick:
+        st.selectbox(
+            "Daftar Contoh Kalimat:",
+            options=sample_options,
+            key="preset_picker",
+            on_change=apply_selected_sample,
+            label_visibility="collapsed"
+        )
+    with col_rand:
+        st.button("🎲 Acak Kalimat", on_click=pick_random_sample, use_container_width=True)
 
     user_text = st.text_area(
         "Masukkan teks cuitan atau komentar:",
-        value=st.session_state["sample_input"],
+        key="sample_input",
         height=110,
         placeholder="Ketik kalimat Bahasa Indonesia di sini..."
     )
@@ -373,9 +504,11 @@ with tab_single:
                     with st.spinner(f"Menguji {m_meta['display_name']}..."):
                         tok, mdl, dev = load_model_and_tokenizer(m_meta["path"])
                         res = predict_single(user_text, tok, mdl, dev, threshold=threshold)
+                        del tok, mdl
+                        gc.collect()
                     compare_timings.append((m_meta["display_name"], res["inference_ms"]))
                     badge = "🚨 **HATE SPEECH**" if res["label"] == 1 else "✅ **BUKAN HS**"
-                    st.markdown(f"**{m_meta['display_name']}** {'⭐' if m_meta.get('is_best') else ''}")
+                    st.markdown(f"**{m_meta['display_name']}**")
                     if res["label"] == 1:
                         st.error(f"{badge}\n\nSkor HS: **{res['prob_hs']*100:.2f}%**  \n⏱️ Waktu: **{res['inference_ms']:.1f} ms**")
                     else:
@@ -401,54 +534,106 @@ with tab_single:
 
 
 # ==============================================================================
-# TAB 2: UJI MASSAL VIA UPLOAD CSV
+# TAB 2: UJI MASSAL (BANYAK KALIMAT LANGSUNG & UPLOAD CSV)
 # ==============================================================================
+SAMPLE_BATCH_TEXT = "\n".join([
+    "Dasar lu cewek goblok ga tau malu, pantesan gaada yg mau sama lu!",
+    "Muka jelek item kayak lu gausah banyak gaya di sosmed deh njs bgt",
+    "Bct bgt sih ni org gblk, gaotak bgt klian smua pantesan dibenci!",
+    "Wong kyk kowe ora pantes ngomong di depan umum, mending minggir bae",
+    "Anjir macet parah bgt hari ini ditambah motor gue mogok di jalan raya",
+    "Pelayanan pengirimannya agak lambat kemarin, semoga bsk bs diperbaiki ya",
+    "Hari ini jadwal seminar tugas akhir dimulai jam sembilan pagi di aula",
+    "Selamat ya atas pencapaian skripsinya hari ini, keren bgt presentasinya!"
+])
+
+
+def render_batch_classification(df_source: pd.DataFrame, text_col: str, model_meta, threshold_val: float):
+    """Menjalankan inferensi batch dan menampilkan metrik, grafik, tabel, serta tombol unduh."""
+    if model_meta is None:
+        st.error("Model belum tersedia. Ekstrak `paket_model_streamlit.zip` terlebih dahulu.")
+        return
+
+    tok, mdl, dev = load_model_and_tokenizer(model_meta["path"])
+    norm_texts, probs_hs, preds, elapsed_sec = predict_batch(
+        df_source[text_col].fillna("").tolist(), tok, mdl, dev, threshold=threshold_val
+    )
+
+    df_out = df_source.copy()
+    df_out["Teks_Normalized"] = norm_texts
+    df_out["Probabilitas_HS (%)"] = [round(p * 100, 2) for p in probs_hs]
+    df_out["Prediksi_Label"] = preds
+    df_out["Kategori"] = ["Hate Speech" if p == 1 else "Bukan Hate Speech" for p in preds]
+
+    n_hs = int(sum(preds))
+    n_non = len(preds) - n_hs
+    ms_per_tweet = (elapsed_sec / max(1, len(preds))) * 1000.0
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Total Kalimat Diproses", f"{len(preds):,}")
+    b2.metric("Terdeteksi Hate Speech", f"{n_hs:,} ({n_hs/len(preds)*100:.1f}%)")
+    b3.metric("Bukan Hate Speech", f"{n_non:,} ({n_non/len(preds)*100:.1f}%)")
+    b4.metric("⏱️ Total Waktu", f"{elapsed_sec:.2f} dtk", f"{ms_per_tweet:.1f} ms/kalimat")
+
+    fig, ax = plt.subplots(figsize=(5.5, 3.2))
+    ax.bar(["Bukan Hate Speech", "Hate Speech"], [n_non, n_hs], color=["#16a34a", "#dc2626"], edgecolor="black")
+    ax.set_ylabel("Jumlah Kalimat")
+    ax.set_title(f"Ringkasan Deteksi ({model_meta['display_name']})")
+    st.pyplot(fig)
+
+    st.dataframe(df_out.head(50), use_container_width=True, hide_index=True)
+    csv_bytes = df_out.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="📥 Download Hasil Klasifikasi (.csv)",
+        data=csv_bytes,
+        file_name="hasil_deteksi_cyberbullying.csv",
+        mime="text/csv"
+    )
+
+
 with tab_batch:
-    st.subheader("Klasifikasi Massal dari File CSV")
-    st.markdown("Unggah file `.csv` berisi kumpulan komentar/tweet media sosial X untuk dimoderasi secara otomatis.")
+    st.subheader("Klasifikasi Banyak Kalimat Sekaligus")
+    st.markdown(
+        "Uji beberapa komentar/cuitan sekaligus secara cepat dengan **mengetik/menempel banyak baris teks** "
+        "atau dengan **mengunggah file `.csv`**."
+    )
 
-    uploaded_csv = st.file_uploader("Pilih file CSV", type=["csv"])
-    if uploaded_csv is not None:
-        df_up = pd.read_csv(uploaded_csv)
-        st.write(f"Jumlah baris terdeteksi: **{len(df_up):,} baris** | Kolom: `{list(df_up.columns)}`")
-        text_column = st.selectbox("Pilih kolom yang berisi teks cuitan:", options=list(df_up.columns))
+    batch_mode = st.radio(
+        "Pilih Metode Input Massal:",
+        options=["✍️ Input Banyak Kalimat Langsung", "📁 Upload File CSV"],
+        horizontal=True
+    )
 
-        if st.button("🚀 Jalankan Klasifikasi Massal", type="primary"):
-            if selected_model_meta is None:
-                st.error("Model belum tersedia. Ekstrak `paket_model_streamlit.zip` terlebih dahulu.")
+    if batch_mode == "✍️ Input Banyak Kalimat Langsung":
+        b_btn1, b_btn2, _ = st.columns([2, 1, 2])
+        if b_btn1.button("📋 Muat Contoh Uji Siap Pakai (8 Kalimat)", use_container_width=True):
+            st.session_state["batch_text_input"] = SAMPLE_BATCH_TEXT
+        if b_btn2.button("🗑️ Kosongkan", use_container_width=True):
+            st.session_state["batch_text_input"] = ""
+
+        batch_raw_text = st.text_area(
+            "Masukkan daftar kalimat (pisahkan dengan Enter — 1 baris = 1 kalimat):",
+            key="batch_text_input",
+            height=210,
+            placeholder="Kalimat pertama...\nKalimat kedua...\nKalimat ketiga..."
+        )
+        lines = [line.strip() for line in batch_raw_text.splitlines() if line.strip()]
+        st.caption(f"Jumlah kalimat terdeteksi: **{len(lines)} kalimat**")
+
+        if st.button("🚀 Jalankan Klasifikasi Banyak Kalimat", type="primary"):
+            if not lines:
+                st.warning("Silakan masukkan minimal satu kalimat atau klik tombol 'Muat Contoh Uji Siap Pakai'.")
             else:
-                tok, mdl, dev = load_model_and_tokenizer(selected_model_meta["path"])
-                norm_texts, probs_hs, preds, elapsed_sec = predict_batch(df_up[text_column].fillna("").tolist(), tok, mdl, dev, threshold=threshold)
+                df_manual = pd.DataFrame({"Teks_Input": lines})
+                render_batch_classification(df_manual, "Teks_Input", selected_model_meta, threshold)
+    else:
+        uploaded_csv = st.file_uploader("Pilih file CSV", type=["csv"])
+        if uploaded_csv is not None:
+            df_up = pd.read_csv(uploaded_csv)
+            st.write(f"Jumlah baris terdeteksi: **{len(df_up):,} baris** | Kolom: `{list(df_up.columns)}`")
+            text_column = st.selectbox("Pilih kolom yang berisi teks cuitan:", options=list(df_up.columns))
 
-                df_out = df_up.copy()
-                df_out["Teks_Normalized"] = norm_texts
-                df_out["Probabilitas_HS (%)"] = [round(p * 100, 2) for p in probs_hs]
-                df_out["Prediksi_Label"] = preds
-                df_out["Kategori"] = ["Hate Speech" if p == 1 else "Bukan Hate Speech" for p in preds]
-
-                n_hs = int(sum(preds))
-                n_non = len(preds) - n_hs
-                ms_per_tweet = (elapsed_sec / max(1, len(preds))) * 1000.0
-                b1, b2, b3, b4 = st.columns(4)
-                b1.metric("Total Tweet Diproses", f"{len(preds):,}")
-                b2.metric("Terdeteksi Hate Speech", f"{n_hs:,} ({n_hs/len(preds)*100:.1f}%)")
-                b3.metric("Bukan Hate Speech", f"{n_non:,} ({n_non/len(preds)*100:.1f}%)")
-                b4.metric("⏱️ Total Waktu", f"{elapsed_sec:.2f} dtk", f"{ms_per_tweet:.1f} ms/tweet")
-
-                fig, ax = plt.subplots(figsize=(5.5, 3.2))
-                ax.bar(["Bukan Hate Speech", "Hate Speech"], [n_non, n_hs], color=["#16a34a", "#dc2626"], edgecolor="black")
-                ax.set_ylabel("Jumlah Tweet")
-                ax.set_title(f"Ringkasan Deteksi ({selected_model_meta['display_name']})")
-                st.pyplot(fig)
-
-                st.dataframe(df_out.head(50), use_container_width=True)
-                csv_bytes = df_out.to_csv(index=False).encode("utf-8-sig")
-                st.download_button(
-                    label="📥 Download Hasil Klasifikasi (.csv)",
-                    data=csv_bytes,
-                    file_name="hasil_deteksi_cyberbullying.csv",
-                    mime="text/csv"
-                )
+            if st.button("🚀 Jalankan Klasifikasi Massal (CSV)", type="primary"):
+                render_batch_classification(df_up, text_column, selected_model_meta, threshold)
 
 
 # ==============================================================================
